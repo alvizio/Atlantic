@@ -716,6 +716,7 @@
     let showKeybindsHud = false;
     let showTargetHud = false;
     let showWatermark = true;
+    let showAmmoHud = true;
     const watermark_time_formats = ['12-hour', '24-hour'];
     const watermark_ui_manager_class_slot = 0x697ca0;
     const watermark_map_info_class_slot = 0x6968d8;
@@ -2633,6 +2634,9 @@
     let panelElement = null;
     let activeModsPanel = null;
     let activeModsList = null;
+    let ammoHudPanel = null;
+    let ammoHudToggleButton = null;
+    let ammoHudValueInput = null;
     let keybindsHudPanel = null;
     let keybindsHudList = null;
     let targetHudPanel = null;
@@ -2813,7 +2817,7 @@
     }
 
     function activeModDetail(name) {
-        if (name === 'Infinite Ammo') return String(ammoMaxSeen);
+        if (name === 'Infinite Ammo') return 'UI only · runtime write suspended';
         if (name === 'Aimbot') {
             const actor = aimStatus.targetActor;
             if (actor == null) return '';
@@ -19439,116 +19443,22 @@ void main() {
         rapidFireTick(now);
         fullAutoTick(now);
         instantReloadTick(now);
-        ammoTick(now);
     }, weapon_settings_check_ms);
 
-    const ammo_get_slot = 0x50f6;
-    const ammo_tick_ms = 50;
-    // localWeaponScope validates 0x100 bytes; keep candidate scanning inside that span.
-    const ammo_scan_from = 0x90;
-    const ammo_scan_to = 0xf0;
+    // The previous ammo implementation scanned arbitrary Weapon offsets as ObscuredInt.
+    // The user's WASM trace shows that this can trap inside the game's native getter.
+    // Keep the UI state, but do not attempt runtime ammo reads or writes without a verified field layout.
+    const ammo_runtime_write_available = false;
     const ammo_value_limit = 9999;
-    const ammoOffsetByKlass = new Map();
-    let ammoLastAt = 0;
     let ammoMaxSeen = 0;
-    let ammoLastWeapon = 0;
-    let ammoLastErrorAt = 0;
     let ammoFoundOffset = -1;
 
-    function ammoLocateField(runtime, weapon, ammo) {
-        const view = sceneView(runtime);
-        if (!view || !infoValid(view, weapon, 0x100)) return 0;
-        const klass = infoUint(view, weapon);
-        if (!klass) return 0;
-        const cached = ammoOffsetByKlass.get(klass);
-        if (cached !== undefined) {
-            const pointer = weapon + cached;
-            if (readObscuredIntAt(runtime, pointer) === ammo) {
-                ammoFoundOffset = cached;
-                return pointer;
-            }
-            ammoOffsetByKlass.delete(klass);
-        }
-        for (let offset = ammo_scan_from; offset < ammo_scan_to; offset += 4) {
-            const pointer = weapon + offset;
-            if (readObscuredIntAt(runtime, pointer) !== ammo) continue;
-            ammoOffsetByKlass.set(klass, offset);
-            ammoFoundOffset = offset;
-            return pointer;
-        }
-        return 0;
-    }
-
-    function ammoTick(now) {
-        if (!infiniteAmmo && !ammoSetArmed) return;
-        if (now - ammoLastAt < ammo_tick_ms) return;
-        ammoLastAt = now;
-        try {
-            const runtime = findSceneRuntime();
-            if (!runtime) return;
-            const scope = localWeaponScope(runtime);
-            if (!scope) return;
-            const view = sceneView(runtime);
-            if (!view || !infoValid(view, scope.weapon, 0x100)) return;
-            // Do not compete with the game's reload state machine.
-            if (view.getUint8(scope.weapon + 0xcd) !== 0) return;
-            if (ammoLastWeapon !== scope.weapon) {
-                ammoLastWeapon = scope.weapon;
-                ammoMaxSeen = 0;
-                // Keep an explicitly armed Set Ammo request across weapon switches.
-            }
-            const getAmmo = sceneFunction(runtime, ammo_get_slot);
-            const ammo = getAmmo(scope.shooter, 0);
-            if (!Number.isInteger(ammo) || ammo < 0) return;
-            if (ammo > ammoMaxSeen) ammoMaxSeen = ammo;
-            const target = Math.max(0, Math.min(ammo_value_limit,
-                Math.round(ammoSetArmed ? ammoSetValue : ammoMaxSeen)));
-            if (target <= 0) return;
-            if (ammo >= target) {
-                if (ammoSetArmed) ammoSetArmed = false;
-                return;
-            }
-            const field = ammoLocateField(runtime, scope.weapon, ammo);
-            if (!field) throw new Error('Ammo field was not found inside the validated Weapon range.');
-            const originalFieldValue = readObscuredIntAt(runtime, field);
-            if (originalFieldValue !== ammo) {
-                ammoOffsetByKlass.delete(infoUint(view, scope.weapon));
-                ammoFoundOffset = -1;
-                throw new Error('Ammo candidate changed before the write; retrying after the next scan.');
-            }
-            if (!writeObscuredIntAt(runtime, field, target)) {
-                throw new Error('Ammo write was rejected.');
-            }
-            if (getAmmo(scope.shooter, 0) !== target) {
-                // Roll back the candidate if it did not control the getter result.
-                try { writeObscuredIntAt(runtime, field, originalFieldValue); } catch (_) {}
-                ammoOffsetByKlass.delete(infoUint(view, scope.weapon));
-                ammoFoundOffset = -1;
-                throw new Error('Ammo did not read back correctly; the candidate field was rolled back.');
-            }
-            if (infiniteAmmo) ammoMaxSeen = Math.max(ammoMaxSeen, target);
-            ammoSetArmed = false;
-        } catch (error) {
-            if (now - ammoLastErrorAt > 5000) {
-                ammoLastErrorAt = now;
-                try { reportSceneError('Ammo', error); } catch (_) {}
-            }
-        }
-    }
-
     function setInfiniteAmmoEnabled(enabled) {
-        const next = Boolean(enabled);
-        if (next === infiniteAmmo) {
-            try { renderActiveMods(); } catch (_) {}
-            return;
-        }
-        infiniteAmmo = next;
-        ammoLastAt = 0;
-        ammoLastWeapon = 0;
-        ammoMaxSeen = 0;
+        infiniteAmmo = Boolean(enabled);
+        ammoSetArmed = false;
         ammoFoundOffset = -1;
-        if (!next) ammoSetArmed = false;
         try { renderActiveMods(); } catch (_) {}
+        try { renderAmmoHud(); } catch (_) {}
         try { refreshSyncUi(); } catch (_) {}
         try { refreshKeybindButtons(); } catch (_) {}
         try { saveVectorSettings(); } catch (_) {}
@@ -19558,8 +19468,8 @@ void main() {
         const number = Number(value);
         if (!Number.isFinite(number)) return;
         ammoSetValue = Math.max(1, Math.min(ammo_value_limit, Math.round(number)));
-        ammoSetArmed = true;
-        if (infiniteAmmo) ammoMaxSeen = Math.max(ammoMaxSeen, ammoSetValue);
+        ammoSetArmed = false;
+        try { renderAmmoHud(); } catch (_) {}
         try { renderActiveMods(); } catch (_) {}
         try { refreshSyncUi(); } catch (_) {}
         try { saveVectorSettings(); } catch (_) {}
@@ -19569,7 +19479,8 @@ void main() {
         configurable: true,
         get: function () {
             return { offset: ammoFoundOffset, maxSeen: ammoMaxSeen, armed: ammoSetArmed,
-                enabled: infiniteAmmo, value: ammoSetValue };
+                enabled: infiniteAmmo, value: ammoSetValue, available: ammo_runtime_write_available,
+                status: 'runtime_write_suspended_unverified_field' };
         }
     });
 
@@ -19577,7 +19488,8 @@ void main() {
         configurable: true,
         get: function () {
             return { enabled: infiniteAmmo, value: ammoSetValue, maxSeen: ammoMaxSeen,
-                offset: ammoFoundOffset, armed: ammoSetArmed };
+                offset: ammoFoundOffset, armed: ammoSetArmed, available: ammo_runtime_write_available,
+                status: 'runtime_write_suspended_unverified_field' };
         },
         set: function (next) {
             if (typeof next === 'boolean') { setInfiniteAmmoEnabled(next); return; }
@@ -23592,6 +23504,101 @@ noteAimStatus(aimStatus.validPlayers ? 'fov' : 'players', aimStatus.validPlayers
         document.head.appendChild(style);
     }
 
+    function renderAmmoHud() {
+        if (!ammoHudPanel || !ammoHudToggleButton || !ammoHudValueInput) return;
+        ammoHudPanel.style.display = (showAmmoHud || hudEditorActive) ? 'flex' : 'none';
+        ammoHudToggleButton.textContent = infiniteAmmo ? 'AMMO INF: ON' : 'AMMO INF: OFF';
+        ammoHudToggleButton.setAttribute('aria-pressed', infiniteAmmo ? 'true' : 'false');
+        ammoHudToggleButton.style.borderColor = infiniteAmmo ? 'var(--vector-accent)' : 'rgba(255,255,255,.2)';
+        ammoHudToggleButton.style.color = infiniteAmmo ? 'var(--vector-accent)' : '#f2f2f2';
+        if (document.activeElement !== ammoHudValueInput) ammoHudValueInput.value = String(ammoSetValue);
+    }
+
+    function createAmmoHud() {
+        const stale = document.getElementById('AtlanticAmmoHud');
+        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+
+        const panel = document.createElement('div');
+        panel.id = 'AtlanticAmmoHud';
+        ammoHudPanel = panel;
+        Object.assign(panel.style, {
+            position: 'fixed', top: '18px', right: '18px', zIndex: '2147483647',
+            display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '158px',
+            padding: '9px', borderRadius: '8px',
+            background: 'rgba(10,12,18,.84)', border: '1px solid rgba(255,255,255,.18)',
+            boxShadow: '0 5px 18px rgba(0,0,0,.32)', backdropFilter: 'blur(8px)',
+            color: '#f2f2f2', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+            fontSize: '11px', pointerEvents: 'auto', userSelect: 'none'
+        });
+
+        const heading = document.createElement('div');
+        heading.textContent = 'ATLANTIC · AMMO';
+        Object.assign(heading.style, {
+            fontSize: '10px', fontWeight: '800', letterSpacing: '1px',
+            color: 'var(--vector-accent)', opacity: '.95'
+        });
+        panel.appendChild(heading);
+
+        const toggle = document.createElement('button');
+        ammoHudToggleButton = toggle;
+        toggle.type = 'button';
+        Object.assign(toggle.style, {
+            padding: '7px 9px', borderRadius: '6px', border: '1px solid rgba(255,255,255,.2)',
+            background: 'rgba(255,255,255,.06)', color: '#f2f2f2',
+            fontSize: '11px', fontWeight: '800', letterSpacing: '.4px', cursor: 'pointer'
+        });
+        toggle.addEventListener('click', function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            setInfiniteAmmoEnabled(!infiniteAmmo);
+        });
+        panel.appendChild(toggle);
+
+        const valueRow = document.createElement('label');
+        Object.assign(valueRow.style, {
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+            gap: '8px', color: '#d8dce5', fontSize: '10px'
+        });
+        const valueLabel = document.createElement('span');
+        valueLabel.textContent = 'Target value';
+        valueRow.appendChild(valueLabel);
+
+        const valueInput = document.createElement('input');
+        ammoHudValueInput = valueInput;
+        valueInput.type = 'number';
+        valueInput.min = '1';
+        valueInput.max = String(ammo_value_limit);
+        valueInput.step = '1';
+        valueInput.value = String(ammoSetValue);
+        valueInput.title = 'Stored target value; the runtime ammo write is currently suspended';
+        Object.assign(valueInput.style, {
+            width: '58px', boxSizing: 'border-box', padding: '4px 5px',
+            borderRadius: '5px', border: '1px solid rgba(255,255,255,.2)',
+            background: 'rgba(0,0,0,.28)', color: '#fff', fontSize: '11px'
+        });
+        valueInput.addEventListener('change', function () { setAmmoValue(valueInput.value); });
+        valueInput.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter') {
+                setAmmoValue(valueInput.value);
+                valueInput.blur();
+            }
+            event.stopPropagation();
+        });
+        valueRow.appendChild(valueInput);
+        panel.appendChild(valueRow);
+
+        const status = document.createElement('div');
+        status.textContent = 'UI only · ammo write paused after WASM error';
+        Object.assign(status.style, {
+            maxWidth: '176px', color: '#ffcc80', fontSize: '9px',
+            lineHeight: '1.35', whiteSpace: 'normal'
+        });
+        panel.appendChild(status);
+
+        document.body.appendChild(panel);
+        renderAmmoHud();
+    }
+
     function createActiveModsPanel() {
         const stale = document.getElementById('AtlanticActiveMods');
         if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
@@ -23618,6 +23625,7 @@ noteAimStatus(aimStatus.validPlayers ? 'fov' : 'players', aimStatus.validPlayers
         window.setInterval(function () {
             if (hudEditorActive) return;
             if (showModsList && showModDetails) renderActiveMods();
+            renderAmmoHud();
             if (showKeybindsHud) renderKeybindsHud();
             if (showTargetHud) renderTargetHud();
             if (showWatermark) renderWatermark();
@@ -28133,6 +28141,7 @@ function hideHudModeTextMatches(text) {
             s.tpAuraTeamCheck = tpAuraTeamCheck;
             s.tpAuraTargetCheck = tpAuraTargetCheck;
             s.showModsList = showModsList;
+            s.showAmmoHud = showAmmoHud;
             s.showModDetails = showModDetails;
             s.hudPositions = hudPositions;
             s.watermarkPositionV2 = true;
@@ -28256,7 +28265,7 @@ function hideHudModeTextMatches(text) {
     const panic_selectors = [
         '#vector-ui', '#vector-configs', '#vector-users', '#Atlantic-compact-popover',
         '#Atlantic-clan-popup', '#Atlantic-firebase-popup', '#Atlantic-kp-popup',
-        '#AtlanticActiveMods', '#AtlanticKeybindsHud', '#AtlanticTargetHud',
+        '#AtlanticActiveMods', '#AtlanticAmmoHud', '#AtlanticKeybindsHud', '#AtlanticTargetHud',
         '#AtlanticWatermark', '#AtlanticHitboxESP', '#AtlanticHudAlignmentGuides',
         '#AtlanticSpritePreload', '#AtlanticNotice', '#AtlanticSceneError',
         '#Atlantic-logo-pattern'
@@ -28651,6 +28660,7 @@ function hideHudModeTextMatches(text) {
         tpAuraTargetActor = null;
         tpAuraLastTargetAt = performance.now();
         showModsList = s.showModsList === true;
+        showAmmoHud = s.showAmmoHud !== false;
         showModDetails = s.showModDetails !== false;
         showKeybindsHud = s.showKeybindsHud === true;
         showTargetHud = s.showTargetHud === true;
@@ -29116,6 +29126,7 @@ function hideHudModeTextMatches(text) {
 
     function refreshMods() {
         try { renderActiveMods(); } catch (_) {}
+        try { renderAmmoHud(); } catch (_) {}
         try { renderKeybindsHud(); } catch (_) {}
         try { renderTargetHud(); } catch (_) {}
         try { renderWatermark(); } catch (_) {}
@@ -29249,7 +29260,7 @@ function hideHudModeTextMatches(text) {
         fakeLag = false; fakeLagMode = fakelag_mode_default; fakeLagDelayMs = fakelag_delay_default_ms;
         try { syncFakeLagRuntime(); } catch (_) {}
         noSpread = false; rapidFire = false; rapidFireFullAuto = true; instantReload = false;
-        infiniteAmmo = false; ammoSetValue = 30; ammoSetArmed = false; ammoMaxSeen = 0; ammoLastWeapon = 0; ammoFoundOffset = -1;
+        infiniteAmmo = false; ammoSetValue = 30; ammoSetArmed = false; ammoMaxSeen = 0; ammoFoundOffset = -1;
         try { if (panicHidden) setPanicHidden(false); } catch (_) { panicHidden = false; }
         restoreFullAutoFields();
 burst = false; burstAmmoOverrideEnabled = false; burstAmmoPerShot = 5;
@@ -29321,6 +29332,7 @@ burst = false; burstAmmoOverrideEnabled = false; burstAmmoPerShot = 5;
         lastAutoJumpAt = -Infinity;
 
         showModsList = false;
+        showAmmoHud = true;
         showModDetails = true;
         showKeybindsHud = false;
         showTargetHud = false;
@@ -35377,6 +35389,13 @@ kpTabBtn.style.borderBottom = 'none';
         });
         uiSync(ml, function () { return showModsList; });
         hudSec.appendChild(ml.el);
+        var ammoHudToggle = makeToggle('Ammo HUD', showAmmoHud, function (v) {
+            showAmmoHud = v;
+            renderAmmoHud();
+            saveVectorSettings();
+        });
+        uiSync(ammoHudToggle, function () { return showAmmoHud; });
+        hudSec.appendChild(ammoHudToggle.el);
         beginCompactParent(ml, 1);
         var keybindsHudToggle = makeToggle('Keybinds HUD', showKeybindsHud, function (v) {
             showKeybindsHud = v;
@@ -37987,13 +38006,14 @@ userWindowTabArea.appendChild(userWindowTabBtn);
         vectorSettingsSuppressDepth++;
         try {
             renderShell();
-            [activeModsPanel, keybindsHudPanel, targetHudPanel, watermarkPanel].forEach(function (root) {
+            [activeModsPanel, ammoHudPanel, keybindsHudPanel, targetHudPanel, watermarkPanel].forEach(function (root) {
                 if (root && atlanticDomRoots.indexOf(root) < 0) atlanticDomRoots.push(root);
             });
             ensureAtlanticDomRoots();
             installMenuCSS();
             if (!logoPatternRot.childNodes.length) buildLogoPatternRows();
             createActiveModsPanel();
+            createAmmoHud();
             createKeybindsHud();
             createTargetHud();
             createWatermarkHud();
