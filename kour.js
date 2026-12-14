@@ -1,4 +1,4 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name         Atlantic
 // @namespace    http://tampermonkey.net/
 // @author       2FZ (2 Fucking Zesty)
@@ -305,6 +305,10 @@
         if (vectorSettingsUnloadProtected) return;
         vectorSettingsUnloadProtected = true;
 
+        // Temporary runtime-only toggles must not survive navigation.
+        try { if (infiniteAmmo) setInfiniteAmmoEnabled(false); else ammoSetArmed = false; } catch (_) { infiniteAmmo = false; ammoSetArmed = false; }
+        try { if (panicHidden) setPanicHidden(false); } catch (_) { panicHidden = false; }
+
         try { flushVectorSettingsNow(); } catch (_) {}
 
         try { vectorSettingsUnloadSessionSnapshot = collectVectorSettings(); } catch (_) {
@@ -588,10 +592,18 @@
     let rapidFire = false;
     let rapidFireFullAuto = true;
     let instantReload = false;
+    let infiniteAmmo = false;
+    let ammoSetValue = 30;
+    let ammoSetArmed = false;
     let burst = false;
     let autoReload = false;
     let ghostBullets = false;
     let menuOpen = false;
+    let panicHidden = false;
+    const panicSavedStyles = new Map();
+    let panicReapplyTimer = null;
+    let panicObserver = null;
+    let panicConsumeKeyUp = false;
     let leftMouseHeld = false;
     let rightMouseHeld = false;
     let airJump = false;
@@ -654,14 +666,14 @@
     let scopeForcedSetupChildren = [];
     let scopeOverlayErrorAt = 0;
     const scopeOverlayStatus = { state: 'Default', active: false, mask: 0, children: 0, lastError: '' };
-    let health_auto_heal = true;
-    let health_auto_heal_amount = 999999;
-    let health_auto_heal_delay_ms = 1;
+    let health_auto_heal = false;
+    let health_auto_heal_amount = 1000;
+    let health_auto_heal_delay_ms = 10;
     let flashbangEnabled = false;
     let flashbangMuteSound = true;
     let flashbangIntervalMs = 250;
-    let health_max_boost = true;
-    let health_max_value = 999999;
+    let health_max_boost = false;
+    let health_max_value = 300;
     const health_max_value_limit = 999999;
     const health_auto_heal_amount_min = 1;
     const health_auto_heal_amount_max = 999999;
@@ -2717,6 +2729,8 @@
         if (noSpread) mods.push('No Spread');
         if (rapidFire) mods.push('Rapid Fire');
         if (instantReload) mods.push('Instant Reload');
+        if (infiniteAmmo) mods.push('Infinite Ammo');
+        if (panicHidden) mods.push('Panic');
         if (autoReload) mods.push('Auto Reload');
         if (ghostBullets) mods.push('Ghost Bullets');
         if (burst) mods.push('Burst');
@@ -2769,10 +2783,11 @@
     }
 
     function activeModCategory(name) {
+        if (name === 'Panic') return 'Settings';
         if (name === 'Aimbot' || name === 'Triggerbot' ||
             name === 'Invisibility' || name === 'Auto Heal' || name === 'Max Health' ||
             name === 'No Recoil' || name === 'Rapid Fire' || name === 'Instant Reload' ||
-            name === 'Auto Reload' || name === 'No Spread' || name === 'Ghost Bullets' ||
+            name === 'Infinite Ammo' || name === 'Auto Reload' || name === 'No Spread' || name === 'Ghost Bullets' ||
             name === 'Burst' || name === 'One Shot') return 'Combat';
         if (name === 'Spinbot' || name === 'Upside Down') return 'Misc';
         if (name === 'Speed Boost' || name === 'Auto Walk' || name === 'Auto Jump' ||
@@ -2798,6 +2813,7 @@
     }
 
     function activeModDetail(name) {
+        if (name === 'Infinite Ammo') return String(ammoMaxSeen);
         if (name === 'Aimbot') {
             const actor = aimStatus.targetActor;
             if (actor == null) return '';
@@ -3241,12 +3257,10 @@
                     }
                 }
             } else if (close(base, ourBase)) {
+
                 const current = read(now, 'groundLimit');
-                const ratio = record.original.initialGroundLimit
-                    ? record.original.groundLimit / record.original.initialGroundLimit
-                    : 1;
-                if (close(current, Math.fround(ourBase * ratio))) {
-                    write(now, 'groundLimit', record.original.groundLimit);
+                if (Number.isFinite(current) && current >= 0 && current <= 600) {
+                    write(now, 'groundLimit', current / multiplier);
                 }
             }
             return true;
@@ -17672,13 +17686,16 @@ void main() {
     const type_get_type = 0x12b73;
     const findobjectsoftype = 0x9f4e;
 
+    const health_auto_heal_check_ms = 32;
     let health_auto_heal_last_at = 0;
     let health_auto_heal_healed_at = -Infinity;
     const health_auto_heal_cooldown_ms = 100;
     const loop_inspect_check_ms = 50;
+    const health_max_check_ms = 500;
     let health_max_last_at = 0;
     let health_max_baseline = 0;
     let health_max_boost_sent_at = -Infinity;
+    let health_max_boost_sent_value = 0;
     const health_max_set_cooldown_ms = 1000;
     let health_max_restore_pending = false;
     function clamp_auto_heal_amount(value) {
@@ -17709,6 +17726,41 @@ void main() {
         refreshSyncUi();
         refreshMods();
         saveVectorSettings();
+    }
+
+    function auto_heal_tick() {
+        if (!health_auto_heal) return;
+        const now = performance.now();
+        if (now - health_auto_heal_last_at < health_auto_heal_check_ms) return;
+        health_auto_heal_last_at = now;
+        if (health_input_blocked()) {
+            health_runtime_status.state = 'waiting';
+            return;
+        }
+        if (now - health_auto_heal_healed_at <
+            Math.max(health_auto_heal_cooldown_ms, health_auto_heal_delay_ms)) return;
+        try {
+            const ctx = health_local_context();
+            if (!ctx) {
+                health_runtime_status.state = 'waiting';
+                return;
+            }
+            health_runtime_status.state = 'active';
+            health_runtime_status.lastError = '';
+            health_runtime_status.maxHealth = ctx.max;
+            health_runtime_status.health = ctx.current;
+            const missing = ctx.max - ctx.current;
+            if (missing <= 0) return;
+            const amount = Math.max(1, Math.min(health_auto_heal_amount_max, Math.round(health_auto_heal_amount), missing));
+            const heal = health_scene_function(health_heal_slot);
+            if (!heal) return;
+            heal(ctx.hp, Math.min(missing, amount), 0);
+            health_auto_heal_healed_at = now;
+            health_runtime_status.health = Math.min(ctx.max, ctx.current + missing);
+        } catch (error) {
+            health_runtime_status.state = 'error';
+            health_runtime_status.lastError = String(error && error.message ? error.message : error);
+        }
     }
 
     let loopInspectLastAt = 0;
@@ -17937,11 +17989,11 @@ void main() {
             if (!shooter) return null;
             const hp = health_uint(view, shooter + 0x6c);
             if (!health_object_named(view, hp, 'Health', 0xb8) || health_uint(view, hp + 0x14) !== shooter) return null;
-            const dead = view.get_uint8(hp + 0x80) !== 0;
+            if (view.get_uint8(hp + 0x80) !== 0) return null;
             const current = health_read_obscured_int(view, hp + 0x6c);
             const max = health_read_obscured_int(view, hp + 0x58);
-            if (!Number.isInteger(current) || current < 0 || !Number.isInteger(max) || max <= 0) return null;
-            return { view: view, hp: hp, shooter: shooter, current: current, max: max, dead: dead };
+            if (!Number.isInteger(current) || current <= 0 || !Number.isInteger(max) || max <= 0) return null;
+            return { view: view, hp: hp, shooter: shooter, current: current, max: max };
         } catch (_) {
             return null;
         }
@@ -18045,12 +18097,44 @@ void main() {
         saveVectorSettings();
     }
 
+    function health_max_tick() {
+        if (!health_max_boost) {
+            if (health_max_restore_pending) restore_health_max_baseline();
+            return;
+        }
+        const now = performance.now();
+        if (now - health_max_last_at < health_max_check_ms) return;
+        health_max_last_at = now;
+        if (health_input_blocked()) {
+            health_runtime_status.state = 'waiting';
+            return;
+        }
+        try {
+            const ctx = health_local_context();
+            if (!ctx) {
+                health_runtime_status.state = 'waiting';
+                return;
+            }
+            health_capture_baseline(ctx);
+            health_runtime_status.state = 'active';
+            health_runtime_status.lastError = '';
+            const target = Math.max(1, Math.round(health_max_value));
+            if (apply_health_max(ctx, target)) health_runtime_status.maxHealth = target;
+            health_runtime_status.health = ctx.current;
+        } catch (error) {
+            health_runtime_status.state = 'error';
+            health_runtime_status.lastError = String(error && error.message ? error.message : error);
+        }
+    }
+
     window.setInterval(hitboxTick, hitbox_check_ms);
     window.setInterval(instantPlantTick, bomb_check_ms);
     window.setInterval(instantDefuseTick, bomb_check_ms);
     window.setInterval(antiFlashbangTick, anti_flashbang_check_ms);
     window.setInterval(antiSmokeTick, anti_smoke_check_ms);
+    window.setInterval(auto_heal_tick, health_auto_heal_check_ms);
     window.setInterval(loopInspectTick, loop_inspect_check_ms);
+    window.setInterval(health_max_tick, health_max_check_ms);
 
     const native_arena_size = 2048;
     const native_arena_quat = 352;
@@ -19355,7 +19439,153 @@ void main() {
         rapidFireTick(now);
         fullAutoTick(now);
         instantReloadTick(now);
+        ammoTick(now);
     }, weapon_settings_check_ms);
+
+    const ammo_get_slot = 0x50f6;
+    const ammo_tick_ms = 50;
+    // localWeaponScope validates 0x100 bytes; keep candidate scanning inside that span.
+    const ammo_scan_from = 0x90;
+    const ammo_scan_to = 0xf0;
+    const ammo_value_limit = 9999;
+    const ammoOffsetByKlass = new Map();
+    let ammoLastAt = 0;
+    let ammoMaxSeen = 0;
+    let ammoLastWeapon = 0;
+    let ammoLastErrorAt = 0;
+    let ammoFoundOffset = -1;
+
+    function ammoLocateField(runtime, weapon, ammo) {
+        const view = sceneView(runtime);
+        if (!view || !infoValid(view, weapon, 0x100)) return 0;
+        const klass = infoUint(view, weapon);
+        if (!klass) return 0;
+        const cached = ammoOffsetByKlass.get(klass);
+        if (cached !== undefined) {
+            const pointer = weapon + cached;
+            if (readObscuredIntAt(runtime, pointer) === ammo) {
+                ammoFoundOffset = cached;
+                return pointer;
+            }
+            ammoOffsetByKlass.delete(klass);
+        }
+        for (let offset = ammo_scan_from; offset < ammo_scan_to; offset += 4) {
+            const pointer = weapon + offset;
+            if (readObscuredIntAt(runtime, pointer) !== ammo) continue;
+            ammoOffsetByKlass.set(klass, offset);
+            ammoFoundOffset = offset;
+            return pointer;
+        }
+        return 0;
+    }
+
+    function ammoTick(now) {
+        if (!infiniteAmmo && !ammoSetArmed) return;
+        if (now - ammoLastAt < ammo_tick_ms) return;
+        ammoLastAt = now;
+        try {
+            const runtime = findSceneRuntime();
+            if (!runtime) return;
+            const scope = localWeaponScope(runtime);
+            if (!scope) return;
+            const view = sceneView(runtime);
+            if (!view || !infoValid(view, scope.weapon, 0x100)) return;
+            // Do not compete with the game's reload state machine.
+            if (view.getUint8(scope.weapon + 0xcd) !== 0) return;
+            if (ammoLastWeapon !== scope.weapon) {
+                ammoLastWeapon = scope.weapon;
+                ammoMaxSeen = 0;
+                // Keep an explicitly armed Set Ammo request across weapon switches.
+            }
+            const getAmmo = sceneFunction(runtime, ammo_get_slot);
+            const ammo = getAmmo(scope.shooter, 0);
+            if (!Number.isInteger(ammo) || ammo < 0) return;
+            if (ammo > ammoMaxSeen) ammoMaxSeen = ammo;
+            const target = Math.max(0, Math.min(ammo_value_limit,
+                Math.round(ammoSetArmed ? ammoSetValue : ammoMaxSeen)));
+            if (target <= 0) return;
+            if (ammo >= target) {
+                if (ammoSetArmed) ammoSetArmed = false;
+                return;
+            }
+            const field = ammoLocateField(runtime, scope.weapon, ammo);
+            if (!field) throw new Error('Ammo field was not found inside the validated Weapon range.');
+            const originalFieldValue = readObscuredIntAt(runtime, field);
+            if (originalFieldValue !== ammo) {
+                ammoOffsetByKlass.delete(infoUint(view, scope.weapon));
+                ammoFoundOffset = -1;
+                throw new Error('Ammo candidate changed before the write; retrying after the next scan.');
+            }
+            if (!writeObscuredIntAt(runtime, field, target)) {
+                throw new Error('Ammo write was rejected.');
+            }
+            if (getAmmo(scope.shooter, 0) !== target) {
+                // Roll back the candidate if it did not control the getter result.
+                try { writeObscuredIntAt(runtime, field, originalFieldValue); } catch (_) {}
+                ammoOffsetByKlass.delete(infoUint(view, scope.weapon));
+                ammoFoundOffset = -1;
+                throw new Error('Ammo did not read back correctly; the candidate field was rolled back.');
+            }
+            if (infiniteAmmo) ammoMaxSeen = Math.max(ammoMaxSeen, target);
+            ammoSetArmed = false;
+        } catch (error) {
+            if (now - ammoLastErrorAt > 5000) {
+                ammoLastErrorAt = now;
+                try { reportSceneError('Ammo', error); } catch (_) {}
+            }
+        }
+    }
+
+    function setInfiniteAmmoEnabled(enabled) {
+        const next = Boolean(enabled);
+        if (next === infiniteAmmo) {
+            try { renderActiveMods(); } catch (_) {}
+            return;
+        }
+        infiniteAmmo = next;
+        ammoLastAt = 0;
+        ammoLastWeapon = 0;
+        ammoMaxSeen = 0;
+        ammoFoundOffset = -1;
+        if (!next) ammoSetArmed = false;
+        try { renderActiveMods(); } catch (_) {}
+        try { refreshSyncUi(); } catch (_) {}
+        try { refreshKeybindButtons(); } catch (_) {}
+        try { saveVectorSettings(); } catch (_) {}
+    }
+
+    function setAmmoValue(value) {
+        const number = Number(value);
+        if (!Number.isFinite(number)) return;
+        ammoSetValue = Math.max(1, Math.min(ammo_value_limit, Math.round(number)));
+        ammoSetArmed = true;
+        if (infiniteAmmo) ammoMaxSeen = Math.max(ammoMaxSeen, ammoSetValue);
+        try { renderActiveMods(); } catch (_) {}
+        try { refreshSyncUi(); } catch (_) {}
+        try { saveVectorSettings(); } catch (_) {}
+    }
+
+    Object.defineProperty(window, '__AtlanticAmmoProbe', {
+        configurable: true,
+        get: function () {
+            return { offset: ammoFoundOffset, maxSeen: ammoMaxSeen, armed: ammoSetArmed,
+                enabled: infiniteAmmo, value: ammoSetValue };
+        }
+    });
+
+    Object.defineProperty(window, '__AtlanticAmmo', {
+        configurable: true,
+        get: function () {
+            return { enabled: infiniteAmmo, value: ammoSetValue, maxSeen: ammoMaxSeen,
+                offset: ammoFoundOffset, armed: ammoSetArmed };
+        },
+        set: function (next) {
+            if (typeof next === 'boolean') { setInfiniteAmmoEnabled(next); return; }
+            if (!next || typeof next !== 'object') return;
+            if (typeof next.enabled === 'boolean') setInfiniteAmmoEnabled(next.enabled);
+            if (Number.isFinite(next.value)) setAmmoValue(next.value);
+        }
+    });
 
     const recoil_check_ms = 50;
     const no_spread_fields = [0x30, 0xa4];
@@ -27796,6 +28026,9 @@ function hideHudModeTextMatches(text) {
             s.rapidFire = rapidFire;
             s.rapidFireFullAuto = rapidFireFullAuto;
             s.instantReload = instantReload;
+            s.infiniteAmmo = infiniteAmmo;
+            s.ammoSetValue = ammoSetValue;
+            s.panicHidden = panicHidden;
             s.ghostBullets = ghostBullets;
             s.burst = burst;
             s.autoReload = autoReload;
@@ -28020,6 +28253,97 @@ function hideHudModeTextMatches(text) {
         try { releaseFlyKeys(); } catch (_) {}
     }
 
+    const panic_selectors = [
+        '#vector-ui', '#vector-configs', '#vector-users', '#Atlantic-compact-popover',
+        '#Atlantic-clan-popup', '#Atlantic-firebase-popup', '#Atlantic-kp-popup',
+        '#AtlanticActiveMods', '#AtlanticKeybindsHud', '#AtlanticTargetHud',
+        '#AtlanticWatermark', '#AtlanticHitboxESP', '#AtlanticHudAlignmentGuides',
+        '#AtlanticSpritePreload', '#AtlanticNotice', '#AtlanticSceneError',
+        '#Atlantic-logo-pattern'
+    ];
+
+    function panicHideElement(element) {
+        if (!element || !element.style) return;
+        if (!panicSavedStyles.has(element)) {
+            panicSavedStyles.set(element, {
+                value: element.style.getPropertyValue('display'),
+                priority: element.style.getPropertyPriority('display')
+            });
+        }
+        if (element.style.getPropertyValue('display') !== 'none' ||
+            element.style.getPropertyPriority('display') !== 'important') {
+            element.style.setProperty('display', 'none', 'important');
+        }
+        if (element.dataset) element.dataset.atlanticPanic = '1';
+    }
+
+    function panicApply() {
+        if (!panicHidden || !document) return;
+        try {
+            [uiRoot, configWindowRoot, userWindowRoot, backdrop, logoPatternOverlay].forEach(panicHideElement);
+            document.querySelectorAll(panic_selectors.join(',')).forEach(panicHideElement);
+            document.querySelectorAll('canvas[data-atlantic-overlay="1"]').forEach(panicHideElement);
+        } catch (_) {}
+    }
+
+    function panicRestore() {
+        panicSavedStyles.forEach(function (saved, element) {
+            if (!element || !element.style) return;
+            try {
+                if (saved && saved.value) element.style.setProperty('display', saved.value, saved.priority || '');
+                else element.style.removeProperty('display');
+                if (element.dataset) delete element.dataset.atlanticPanic;
+            } catch (_) {}
+        });
+        panicSavedStyles.clear();
+        try { refreshMods(); } catch (_) {}
+        try { renderActiveMods(); } catch (_) {}
+        try { renderKeybindsHud(); } catch (_) {}
+    }
+
+    function setPanicHidden(hidden) {
+        const next = Boolean(hidden);
+        if (panicHidden === next) return;
+        panicHidden = next;
+        if (panicHidden) {
+            if (hudEditorActive) { try { hudEditorExit(); } catch (_) {} }
+            if (uiVisible) { try { toggleVectorUI(); } catch (_) {} }
+            try { closeDrop(); } catch (_) {}
+            try { closeActiveColorPicker(); } catch (_) {}
+            try { closeAtlanticInfoPopup(); } catch (_) {}
+            try { if (typeof closeAllUiPopups === 'function') closeAllUiPopups(); } catch (_) {}
+            panicApply();
+            if (typeof MutationObserver === 'function' && document.documentElement) {
+                try {
+                    panicObserver = new MutationObserver(function () { panicApply(); });
+                    panicObserver.observe(document.documentElement, {
+                        childList: true, subtree: true, attributes: true, attributeFilter: ['style']
+                    });
+                } catch (_) { panicObserver = null; }
+            }
+            if (!panicReapplyTimer) panicReapplyTimer = window.setInterval(panicApply, 500);
+        } else {
+            if (panicReapplyTimer) {
+                window.clearInterval(panicReapplyTimer);
+                panicReapplyTimer = null;
+            }
+            if (panicObserver) {
+                try { panicObserver.disconnect(); } catch (_) {}
+                panicObserver = null;
+            }
+            panicRestore();
+        }
+        try { refreshKeybindButtons(); } catch (_) {}
+        try { saveVectorSettings(); } catch (_) {}
+    }
+
+    Object.defineProperty(window, '__AtlanticPanic', {
+        configurable: true,
+        get: function () { return { hidden: panicHidden }; },
+        set: function (value) { setPanicHidden(value); }
+    });
+
+
     function applyVectorSettings(snapshot, persist = true) {
         if (!persist) {
             try { flushVectorSettingsNow(); } catch (_) {}
@@ -28034,6 +28358,7 @@ function hideHudModeTextMatches(text) {
         vectorSettingsApplyDepth++;
         try {
             applyVectorSettingsState(s);
+            if (s.panicHidden === true) setPanicHidden(true);
         } catch (_) {
         } finally {
             vectorSettingsApplyDepth--;
@@ -28139,6 +28464,9 @@ function hideHudModeTextMatches(text) {
         rapidFire = !!s.rapidFire;
         rapidFireFullAuto = s.rapidFireFullAuto !== false;
         instantReload = !!s.instantReload;
+        infiniteAmmo = !!s.infiniteAmmo;
+        if (Number.isFinite(s.ammoSetValue)) ammoSetValue = Math.max(1, Math.min(ammo_value_limit, Math.round(s.ammoSetValue)));
+        ammoSetArmed = false;
         ghostBullets = !!s.ghostBullets;
         burst = !!s.burst;
         autoReload = !!s.autoReload;
@@ -28921,6 +29249,8 @@ function hideHudModeTextMatches(text) {
         fakeLag = false; fakeLagMode = fakelag_mode_default; fakeLagDelayMs = fakelag_delay_default_ms;
         try { syncFakeLagRuntime(); } catch (_) {}
         noSpread = false; rapidFire = false; rapidFireFullAuto = true; instantReload = false;
+        infiniteAmmo = false; ammoSetValue = 30; ammoSetArmed = false; ammoMaxSeen = 0; ammoLastWeapon = 0; ammoFoundOffset = -1;
+        try { if (panicHidden) setPanicHidden(false); } catch (_) { panicHidden = false; }
         restoreFullAutoFields();
 burst = false; burstAmmoOverrideEnabled = false; burstAmmoPerShot = 5;
         autoReload = false; ghostBullets = false; airJump = false;
@@ -29381,6 +29711,17 @@ burst = false; burstAmmoOverrideEnabled = false; burstAmmoPerShot = 5;
         });
         uiSync(irel, function () { return instantReload; });
         wpnSec.appendChild(irel.el);
+        var infAmmo = makeToggle('Infinite Ammo', infiniteAmmo, function (v) {
+            setInfiniteAmmoEnabled(v);
+        }, anticheat_warning);
+        uiSync(infAmmo, function () { return infiniteAmmo; });
+        wpnSec.appendChild(infAmmo.el);
+        beginCompactParent(infAmmo, 2);
+        var infAmmoValue = makeSlider('Ammo Value', 1, ammo_value_limit, 1, ammoSetValue, function (v) {
+            setAmmoValue(v);
+        });
+        wpnSec.appendChild(infAmmoValue.el);
+        uiSyncVisible(infAmmoValue, function () { return infiniteAmmo; });
         var arel = makeToggle('Auto Reload', autoReload, function (v) { setAutoReloadEnabled(v); refreshMods(); });
         uiSync(arel, function () { return autoReload; });
         wpnSec.appendChild(arel.el);
@@ -35358,6 +35699,8 @@ kpTabBtn.style.borderBottom = 'none';
         { id: 'rapidfire', label: 'Rapid Fire', get: function () { return rapidFire; }, set: function (v) { rapidFire = v; if (!v) { restoreWeaponFireSettings(); restoreFullAutoFields(); } refreshMods(); saveVectorSettings(); } },
         { id: 'rapidfirefullauto', label: 'Full Auto', get: function () { return rapidFireFullAuto; }, set: function (v) { rapidFireFullAuto = v; if (!v) restoreFullAutoFields(); saveVectorSettings(); } },
         { id: 'instrel', label: 'Instant Reload', get: function () { return instantReload; }, set: function (v) { instantReload = v; if (!v) restoreWeaponFireSettings(); refreshMods(); saveVectorSettings(); } },
+        { id: 'infiniteammo', label: 'Infinite Ammo', get: function () { return infiniteAmmo; }, set: function (v) { setInfiniteAmmoEnabled(v); refreshMods(); } },
+        { id: 'panic', label: 'Panic Hide', get: function () { return panicHidden; }, set: function (v) { setPanicHidden(v); refreshMods(); } },
         { id: 'allowmove', label: 'Always Allow Movement', get: function () { return alwaysAllowMovement; }, set: function (v) { alwaysAllowMovement = v; refreshMods(); saveVectorSettings(); } },
         { id: 'allowshoot', label: 'Always Allow Shooting', get: function () { return alwaysAllowShooting; }, set: function (v) { alwaysAllowShooting = v; refreshMods(); saveVectorSettings(); } },
         { id: 'chickennames', label: 'Chicken Names', get: function () { return chickenNameESP; }, set: function (v) { chickenNameESP = v; refreshCleanChickenTracking(); refreshMods(); } },
@@ -37783,6 +38126,24 @@ userWindowTabArea.appendChild(userWindowTabBtn);
         }
     }
 
+    window.addEventListener('keydown', function (event) {
+        if (event.__AtlanticSyntheticKey || event.isComposing) return;
+        if (event.code !== 'KeyF' || event.repeat) return;
+        if (editingText(event) || keybindCapturing()) return;
+        if (event.ctrlKey || event.altKey || event.metaKey) return;
+        setPanicHidden(!panicHidden);
+        panicConsumeKeyUp = true;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, true);
+
+    window.addEventListener('keyup', function (event) {
+        if (event.__AtlanticSyntheticKey || event.code !== 'KeyF' || !panicConsumeKeyUp) return;
+        panicConsumeKeyUp = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, true);
+
     document.addEventListener('keydown', function (e) {
         if (e.code === 'Insert' || e.code === 'Backquote') {
             if (e.repeat) return;
@@ -37804,482 +38165,5 @@ userWindowTabArea.appendChild(userWindowTabBtn);
         e.stopImmediatePropagation();
         hudEditorExit();
     }, true);
-
-
-    /* ============================================================
-       Atlantic — Health core + Lift + scene fixers
-       Смещения: Health @ shooter+0x6c, currentHealth @ health+0x6c
-       (ObscuredInt: key@+0, hidden@+4, inited@+8), died @ 0x80 / 0xa8
-       ============================================================ */
-
-    const atlantic_health = Object.freeze({
-        shooterClass: 0x6975ec,
-        classStatics: 0x5c,
-        photonView: 0x10,
-        photonIsMine: 0x40,
-        health: 0x6c,
-        current: 0x6c,
-        localDied: 0x80,
-        globalDied: 0xa8,
-        transformSlot: 0xb95,
-        getPositionSlot: 0xb96,
-        setPositionSlot: 0xb97,
-        getLocalPositionSlot: 0xa05e,
-        setLocalPositionSlot: 0xa05f
-    });
-
-    const health_tick_ms = 40;
-    const health_value_min = 1;
-    const health_value_max = 1000000000;
-    const health_value_default = 999999;
-    const lift_height_min = 0.5;
-    const lift_height_max = 400;
-    const lift_height_default = 18;
-    const lift_tolerance = 0.02;
-
-    let healthLocalEnabled = true;
-    let healthLocalValue = health_value_default;
-    let healthEnemyEnabled = false;
-    let healthEnemyValue = health_value_default;
-    let liftEnabled = false;
-    let liftHeight = lift_height_default;
-    let liftIncludeTeam = false;
-    let liftOnlyTarget = false;
-
-    const healthOriginals = new Map();
-    const liftRecords = new Map();
-    let healthEngineErrorReported = false;
-    let healthEngineFailures = 0;
-    let healthTimer = null;
-
-    function healthView() {
-        const runtime = findSceneRuntime();
-        return runtime ? sceneView(runtime) : null;
-    }
-
-    function obscuredWrite(view, pointer, value) {
-        if (!infoValid(view, pointer, 20)) return false;
-        const target = Math.max(health_value_min, Math.min(health_value_max, value | 0));
-        const key = view.getInt32(pointer, true);
-        view.setInt32(pointer + 4, (target ^ key) | 0, true);
-        if (view.getUint8(pointer + 8) !== 1) view.setUint8(pointer + 8, 1);
-        const check = (view.getInt32(pointer + 4, true) ^ view.getInt32(pointer, true)) | 0;
-        return check === target;
-    }
-
-    function healthResolveLocal(view) {
-        const klass = infoUint(view, atlantic_health.shooterClass);
-        if (!infoClassNamed(view, klass, 'Shooter')) return null;
-        const statics = infoUint(view, klass + atlantic_health.classStatics);
-        const shooter = infoUint(view, statics);
-        if (!infoObjectNamed(view, shooter, 'Shooter', 0x208)) return null;
-        const photon = infoUint(view, shooter + atlantic_health.photonView);
-        if (!infoObjectNamed(view, photon, 'PhotonView', 0x44)) return null;
-        if (view.getUint8(photon + atlantic_health.photonIsMine) !== 1) return null;
-        const health = infoUint(view, shooter + atlantic_health.health);
-        if (!infoObjectNamed(view, health, 'Health', 0xb8)) return null;
-        return { shooter, health };
-    }
-
-    function healthRemember(view, health) {
-        if (healthOriginals.has(health)) return;
-        const current = readObscuredInt(view, health + atlantic_health.current);
-        if (current === null) return;
-        healthOriginals.set(health, current);
-    }
-
-    function healthPin(view, health, value) {
-        healthRemember(view, health);
-        return obscuredWrite(view, health + atlantic_health.current, value);
-    }
-
-    function healthIsDead(view, health) {
-        return view.getUint8(health + atlantic_health.localDied) !== 0 ||
-            view.getUint8(health + atlantic_health.globalDied) !== 0;
-    }
-
-    function healthRestoreAll() {
-        const view = healthView();
-        if (!view) { healthOriginals.clear(); return; }
-        for (const [health, original] of healthOriginals) {
-            if (!infoObjectNamed(view, health, 'Health', 0xb8)) continue;
-            obscuredWrite(view, health + atlantic_health.current, original);
-        }
-        healthOriginals.clear();
-    }
-
-    function healthTeamCode(runtime, shooter) {
-        try {
-            const state = triggerTeamState(runtime, shooter);
-            return state && state.kind === 'team' ? state.code : null;
-        } catch (_) { return null; }
-    }
-
-    function healthTargets(runtime, view) {
-        const out = [];
-        const now = performance.now();
-        const local = healthResolveLocal(view);
-        const ownTeam = liftIncludeTeam ? null : healthTeamCode(runtime, local && local.shooter);
-        for (const info of playerInfoByActor.values()) {
-            if (!info || !info.runtime || info.runtime.table !== runtime.table) continue;
-            if (local && info.shooter === local.shooter) continue;
-            if (info.isLocalBadge) continue;
-            if (!Number.isFinite(info.t) || now - info.t > player_info_stale_ms) continue;
-            if (!espAlive(view, info.shooter, 'Shooter', info.shooterNative)) continue;
-            const photon = infoUint(view, info.shooter + atlantic_health.photonView);
-            if (!infoObjectNamed(view, photon, 'PhotonView', 0x5c)) continue;
-            if (view.getUint8(photon + atlantic_health.photonIsMine) !== 0) continue;
-            const health = infoUint(view, info.shooter + atlantic_health.health);
-            if (!infoObjectNamed(view, health, 'Health', 0xb8)) continue;
-            if (ownTeam !== null) {
-                const other = healthTeamCode(runtime, info.shooter);
-                if (other !== null && other === ownTeam) continue;
-            }
-            out.push({ info, health });
-        }
-        if (liftOnlyTarget && aimStatus &&
-            (aimStatus.state === 'assisting' || aimStatus.state === 'aligned') &&
-            aimStatus.targetActor != null) {
-            const only = out.filter(entry => entry.info.actor === aimStatus.targetActor);
-            if (only.length) return only;
-        }
-        return out;
-    }
-
-    function liftTransform(runtime, view, shooter) {
-        const transform = sceneFunction(runtime, atlantic_health.transformSlot)(shooter, 0) >>> 0;
-        if (!infoObjectNamed(view, transform, 'Transform', 12)) return 0;
-        return transform;
-    }
-
-    function liftRecord(actor, transform, view) {
-        let record = liftRecords.get(actor);
-        if (record && record.transform === transform &&
-            record.transformNative === infoUint(view, transform + 8)) return record;
-        record = { transform, transformNative: infoUint(view, transform + 8),
-            baseY: null, mode: 'world', basis: null };
-        liftRecords.set(actor, record);
-        return record;
-    }
-
-    function liftReadWorld(runtime, transform, scratch) {
-        const point = espVector(runtime, transform, scratch);
-        return point && Number.isFinite(point.y) ? point : null;
-    }
-
-    function liftMeasureBasis(runtime, transform, scratch) {
-        const getPos = sceneFunction(runtime, atlantic_health.getPositionSlot);
-        const getLocal = sceneFunction(runtime, atlantic_health.getLocalPositionSlot);
-        const setLocal = sceneFunction(runtime, atlantic_health.setLocalPositionSlot);
-        const readVec = function (fn) {
-            fn(scratch, transform, 0);
-            const fresh = sceneView(runtime);
-            return { x: fresh.getFloat32(scratch, true), y: fresh.getFloat32(scratch + 4, true),
-                z: fresh.getFloat32(scratch + 8, true) };
-        };
-        const writeVec = function (p) {
-            const fresh = sceneView(runtime);
-            fresh.setFloat32(scratch + 12, Math.fround(p.x), true);
-            fresh.setFloat32(scratch + 16, Math.fround(p.y), true);
-            fresh.setFloat32(scratch + 20, Math.fround(p.z), true);
-            setLocal(transform, scratch + 12, 0);
-        };
-        const origin = readVec(getPos);
-        const start = readVec(getLocal);
-        const columns = [];
-        const probes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-        for (let i = 0; i < probes.length; i++) {
-            writeVec({ x: start.x + probes[i][0], y: start.y + probes[i][1],
-                z: start.z + probes[i][2] });
-            const moved = readVec(getPos);
-            columns.push({ x: moved.x - origin.x, y: moved.y - origin.y,
-                z: moved.z - origin.z });
-        }
-        writeVec(start);
-        const a = columns[0].x, b = columns[1].x, c = columns[2].x;
-        const d = columns[0].y, e = columns[1].y, f = columns[2].y;
-        const g = columns[0].z, h = columns[1].z, i = columns[2].z;
-        const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-        if (!Number.isFinite(det) || Math.abs(det) < 1e-9) return null;
-        const inv = 1 / det;
-        return [
-            { x: (e * i - f * h) * inv, y: (c * h - b * i) * inv, z: (b * f - c * e) * inv },
-            { x: (f * g - d * i) * inv, y: (a * i - c * g) * inv, z: (c * d - a * f) * inv },
-            { x: (d * h - e * g) * inv, y: (b * g - a * h) * inv, z: (a * e - b * d) * inv }
-        ];
-    }
-
-    function liftWrite(runtime, record, scratch, targetY) {
-        const view = sceneView(runtime);
-        const world = liftReadWorld(runtime, record.transform, scratch);
-        if (!world) return false;
-        const delta = targetY - world.y;
-        if (Math.abs(delta) <= lift_tolerance) return true;
-
-        if (record.mode === 'world') {
-            view.setFloat32(scratch, Math.fround(world.x), true);
-            view.setFloat32(scratch + 4, Math.fround(targetY), true);
-            view.setFloat32(scratch + 8, Math.fround(world.z), true);
-            sceneFunction(runtime, atlantic_health.setPositionSlot)(record.transform, scratch, 0);
-            const check = liftReadWorld(runtime, record.transform, scratch);
-            if (check && Math.abs(check.y - targetY) <= 0.25) return true;
-            record.mode = 'local';
-            record.basis = null;
-        }
-
-        if (!record.basis) record.basis = liftMeasureBasis(runtime, record.transform, scratch);
-        if (!record.basis) return false;
-        const inv = record.basis;
-        const getLocal = sceneFunction(runtime, atlantic_health.getLocalPositionSlot);
-        const setLocal = sceneFunction(runtime, atlantic_health.setLocalPositionSlot);
-        getLocal(scratch + 12, record.transform, 0);
-        const fresh = sceneView(runtime);
-        const local = { x: fresh.getFloat32(scratch + 12, true),
-            y: fresh.getFloat32(scratch + 16, true), z: fresh.getFloat32(scratch + 20, true) };
-        fresh.setFloat32(scratch + 12, Math.fround(local.x + inv[0].y * delta), true);
-        fresh.setFloat32(scratch + 16, Math.fround(local.y + inv[1].y * delta), true);
-        fresh.setFloat32(scratch + 20, Math.fround(local.z + inv[2].y * delta), true);
-        setLocal(record.transform, scratch + 12, 0);
-        return true;
-    }
-
-    function liftRelease(runtime, record, scratch) {
-        if (record.baseY === null) return;
-        try { liftWrite(runtime, record, scratch, record.baseY); } catch (_) {}
-    }
-
-    function healthTick() {
-        const runtime = findSceneRuntime();
-        if (!runtime) return;
-        const view = sceneView(runtime);
-        if (!view || !sceneBuildMatches(view)) return;
-
-        let failures = 0;
-        let scratch = 0;
-
-        try {
-            if (healthLocalEnabled || healthEnemyEnabled || liftEnabled) {
-                scratch = sceneScratchPointer(runtime);
-            }
-
-            if (healthLocalEnabled) {
-                const local = healthResolveLocal(view);
-                if (local && !healthIsDead(view, local.health) &&
-                    !healthPin(view, local.health, healthLocalValue)) failures++;
-            }
-
-            if (healthEnemyEnabled || liftEnabled) {
-                const targets = healthTargets(runtime, view);
-                const seen = new Set();
-                for (const target of targets) {
-                    seen.add(target.info.actor);
-                    if (healthEnemyEnabled && !healthIsDead(view, target.health) &&
-                        !healthPin(view, target.health, healthEnemyValue)) failures++;
-                    if (!liftEnabled) continue;
-                    if (typeof voidPlayer !== 'undefined' && voidPlayer.has(target.info.actor)) continue;
-                    const transform = liftTransform(runtime, view, target.info.shooter);
-                    if (!transform) continue;
-                    const record = liftRecord(target.info.actor, transform, view);
-                    if (record.baseY === null) {
-                        const world = liftReadWorld(runtime, record.transform, scratch);
-                        if (!world) continue;
-                        record.baseY = world.y;
-                    }
-                    if (!liftWrite(runtime, record, scratch, record.baseY + liftHeight)) failures++;
-                }
-                for (const [actor, record] of Array.from(liftRecords)) {
-                    if (seen.has(actor)) continue;
-                    liftRelease(runtime, record, scratch || sceneScratchPointer(runtime));
-                    liftRecords.delete(actor);
-                }
-            } else if (liftRecords.size) {
-                const ptr = sceneScratchPointer(runtime);
-                for (const [actor, record] of Array.from(liftRecords)) {
-                    liftRelease(runtime, record, ptr);
-                    liftRecords.delete(actor);
-                }
-            }
-
-            healthEngineFailures = failures;
-            healthEngineErrorReported = false;
-        } catch (error) {
-            healthEngineFailures = -1;
-            if (!healthEngineErrorReported) {
-                healthEngineErrorReported = true;
-                try { reportSceneError('Health', error); } catch (_) {}
-            }
-        }
-    }
-
-    function healthStart() {
-        if (healthTimer) return;
-        healthTick();
-        healthTimer = window.setInterval(healthTick, health_tick_ms);
-    }
-
-    function healthStopIfIdle() {
-        if (healthLocalEnabled || healthEnemyEnabled || liftEnabled) return;
-        if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
-        healthRestoreAll();
-    }
-
-    function persistHealthSettings() {
-        try {
-            localStorage.setItem('Atlantic_HealthLift', JSON.stringify({
-                local: healthLocalEnabled, localValue: healthLocalValue,
-                enemy: healthEnemyEnabled, enemyValue: healthEnemyValue,
-                lift: liftEnabled, liftHeight, team: liftIncludeTeam, only: liftOnlyTarget
-            }));
-        } catch (_) {}
-    }
-
-    function readHealthSettings() {
-        try {
-            const raw = JSON.parse(localStorage.getItem('Atlantic_HealthLift') || '{}');
-            if (typeof raw.local === 'boolean') healthLocalEnabled = raw.local;
-            if (Number.isFinite(raw.localValue)) healthLocalValue = raw.localValue;
-            if (typeof raw.enemy === 'boolean') healthEnemyEnabled = raw.enemy;
-            if (Number.isFinite(raw.enemyValue)) healthEnemyValue = raw.enemyValue;
-            if (typeof raw.lift === 'boolean') liftEnabled = raw.lift;
-            if (Number.isFinite(raw.liftHeight)) liftHeight = raw.liftHeight;
-            if (typeof raw.team === 'boolean') liftIncludeTeam = raw.team;
-            if (typeof raw.only === 'boolean') liftOnlyTarget = raw.only;
-        } catch (_) {}
-    }
-    readHealthSettings();
-
-    function setHealthLocalEnabled(on) {
-        healthLocalEnabled = Boolean(on);
-        if (!healthLocalEnabled) {
-            const view = healthView();
-            const local = view && healthResolveLocal(view);
-            if (local && healthOriginals.has(local.health)) {
-                obscuredWrite(view, local.health + atlantic_health.current,
-                    healthOriginals.get(local.health));
-                healthOriginals.delete(local.health);
-            }
-        }
-        healthStart(); healthStopIfIdle(); persistHealthSettings(); refreshMods();
-    }
-
-    function setHealthLocalValue(value) {
-        const next = Math.max(health_value_min, Math.min(health_value_max, Math.round(Number(value) || 0)));
-        if (next === healthLocalValue) return;
-        healthLocalValue = next;
-        if (healthLocalEnabled) healthStart();
-        persistHealthSettings(); refreshMods();
-    }
-
-    function setHealthEnemyEnabled(on) {
-        healthEnemyEnabled = Boolean(on);
-        if (!healthEnemyEnabled) {
-            const view = healthView();
-            if (view) {
-                for (const [health, original] of Array.from(healthOriginals)) {
-                    if (!infoObjectNamed(view, health, 'Health', 0xb8)) continue;
-                    obscuredWrite(view, health + atlantic_health.current, original);
-                    healthOriginals.delete(health);
-                }
-            }
-        }
-        healthStart(); healthStopIfIdle(); persistHealthSettings(); refreshMods();
-    }
-
-    function setHealthEnemyValue(value) {
-        const next = Math.max(health_value_min, Math.min(health_value_max, Math.round(Number(value) || 0)));
-        if (next === healthEnemyValue) return;
-        healthEnemyValue = next;
-        if (healthEnemyEnabled) healthStart();
-        persistHealthSettings(); refreshMods();
-    }
-
-    function setLiftEnabled(on) {
-        liftEnabled = Boolean(on);
-        if (!liftEnabled) {
-            const runtime = findSceneRuntime();
-            const scratch = runtime && sceneScratchPointer(runtime);
-            if (runtime && scratch) {
-                for (const record of liftRecords.values()) liftRelease(runtime, record, scratch);
-            }
-            liftRecords.clear();
-        }
-        healthStart(); healthStopIfIdle(); persistHealthSettings(); refreshMods();
-    }
-
-    function setLiftHeight(value) {
-        const next = Math.max(lift_height_min, Math.min(lift_height_max, Number(value) || 0));
-        if (next === liftHeight) return;
-        liftHeight = next;
-        persistHealthSettings(); refreshMods();
-    }
-
-    function setLiftIncludeTeam(on) { liftIncludeTeam = Boolean(on); persistHealthSettings(); refreshMods(); }
-    function setLiftOnlyTarget(on) { liftOnlyTarget = Boolean(on); persistHealthSettings(); refreshMods(); }
-
-    /* ---------- fixers ---------- */
-
-    const _evictSceneRuntime = evictSceneRuntime;
-    evictSceneRuntime = function (runtime, reason) {
-        try {
-            if (handChamsOriginal.size) handChamsRestoreAll(runtime);
-            handChamsRelease();
-        } catch (_) {}
-        handChamsRendererCache.clear();
-        handChamsOriginal.clear();
-        handChamsTargets.clear();
-        if (typeof liftRecords !== 'undefined') liftRecords.clear();
-        return _evictSceneRuntime.call(null, runtime, reason);
-    };
-
-    const _AtlanticRememberActiveTrigger = AtlanticRememberActiveTrigger;
-    AtlanticRememberActiveTrigger = function () {
-        try { _AtlanticRememberActiveTrigger(); } catch (_) {}
-    };
-
-    const _getEnabledMods = getEnabledMods;
-    getEnabledMods = function () {
-        let mods = [];
-        try { mods = _getEnabledMods(); } catch (_) {}
-        if (!Array.isArray(mods)) mods = [];
-        // Hide retired legacy health labels; the new core owns these statuses.
-        mods = mods.filter(name => name !== 'Auto Heal' && name !== 'Max Health');
-        if (healthLocalEnabled) mods.push('Max Health');
-        if (healthEnemyEnabled) mods.push('Enemy Health');
-        if (liftEnabled) mods.push('Lift');
-        return mods;
-    };
-
-    const _activeModDetail = activeModDetail;
-    activeModDetail = function (name) {
-        if (name === 'Max Health') return String(healthLocalValue);
-        if (name === 'Enemy Health') return String(healthEnemyValue);
-        if (name === 'Lift') return liftHeight.toFixed(0) + 'm';
-        try { return _activeModDetail(name); } catch (_) { return ''; }
-    };
-
-    const _activeModCategory = activeModCategory;
-    activeModCategory = function (name) {
-        if (name === 'Enemy Health') return 'Combat';
-        if (name === 'Lift') return 'Movement';
-        if (name === 'Max Health') return 'Combat';
-        try { return _activeModCategory(name); } catch (_) { return 'Settings'; }
-    };
-
-    window.__AtlanticHealth = {
-        setLocal: setHealthLocalEnabled, setLocalValue: setHealthLocalValue,
-        setEnemy: setHealthEnemyEnabled, setEnemyValue: setHealthEnemyValue,
-        setLift: setLiftEnabled, setLiftHeight, setLiftTeam: setLiftIncludeTeam,
-        setLiftOnlyTarget, status: () => ({
-            local: healthLocalEnabled, localValue: healthLocalValue,
-            enemy: healthEnemyEnabled, enemyValue: healthEnemyValue,
-            lift: liftEnabled, liftHeight, lifted: liftRecords.size,
-            failures: healthEngineFailures
-        })
-    };
-
-    healthStart();
-    window.addEventListener('pagehide', function () {
-        if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
-    });
 
 })();
